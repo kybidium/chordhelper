@@ -368,6 +368,8 @@ PLAYER_PAGE = """<!doctype html>
     <canvas id="canvas"></canvas>
     <div id="drop" class="drop">Drop MIDI here</div>
   </main>
+  <script src="https://surikov.github.io/webaudiofont/npm/dist/WebAudioFontPlayer.js"></script>
+  <script src="https://surikov.github.io/webaudiofontdata/sound/0000_Aspirin_sf2_file.js"></script>
   <script>
     const canvas = document.querySelector("#canvas");
     const ctx = canvas.getContext("2d");
@@ -386,10 +388,10 @@ PLAYER_PAGE = """<!doctype html>
     let startTime = 0;
     let currentTime = 0;
     let audioContext = null;
+    let masterGain = null;
     let triggered = new Set();
-    const sampleCache = new Map();
-    const sampleMisses = new Set();
-    const soundfontBase = "https://gleitz.github.io/midi-js-soundfonts/MusyngKite/acoustic_grand_piano-mp3";
+    const audioFontPlayer = new WebAudioFontPlayer();
+    const pianoPreset = window._tone_0000_Aspirin_sf2_file;
 
     function resize() {
       const rect = stage.getBoundingClientRect();
@@ -565,18 +567,6 @@ PLAYER_PAGE = """<!doctype html>
       return names[note % 12] + (Math.floor(note / 12) - 1);
     }
 
-    function soundfontName(note) {
-      return midiName(note).replace("#", "s");
-    }
-
-    function nearestSampleNotes(noteNumber) {
-      const candidates = [noteNumber];
-      for (let distance = 1; distance <= 12; distance++) {
-        candidates.push(noteNumber - distance, noteNumber + distance);
-      }
-      return candidates.filter((note) => note >= 21 && note <= 108);
-    }
-
     function setNotes(nextNotes, name) {
       notes = nextNotes.sort((a, b) => a.start - b.start);
       if (!notes.length) throw new Error("No note events found in this MIDI.");
@@ -591,7 +581,6 @@ PLAYER_PAGE = """<!doctype html>
       stopButton.disabled = false;
       drop.classList.add("hidden");
       meta.textContent = `${name} · ${notes.length} notes · ${duration.toFixed(1)}s · ${midiName(min)}-${midiName(max)}`;
-      preloadSamples([...new Set(notes.slice(0, 160).map((note) => note.note))]);
       draw();
     }
 
@@ -617,81 +606,37 @@ PLAYER_PAGE = """<!doctype html>
       await loadBuffer(buffer, name);
     }
 
-    async function fetchSample(sourceNote) {
-      const cached = sampleCache.get(sourceNote);
-      if (cached) return cached;
-      if (sampleMisses.has(sourceNote)) return null;
-      if (!audioContext) return null;
-
-      const promise = fetch(`${soundfontBase}/${soundfontName(sourceNote)}.mp3`)
-        .then((response) => {
-          if (!response.ok) throw new Error("Sample unavailable.");
-          return response.arrayBuffer();
-        })
-        .then((buffer) => audioContext.decodeAudioData(buffer))
-        .then((buffer) => {
-          sampleCache.set(sourceNote, buffer);
-          return buffer;
-        });
-
-      sampleCache.set(sourceNote, promise);
-      try {
-        return await promise;
-      } catch {
-        sampleCache.delete(sourceNote);
-        sampleMisses.add(sourceNote);
-        return null;
+    function prepareAudio() {
+      audioContext ||= new AudioContext();
+      if (!masterGain) {
+        masterGain = audioContext.createGain();
+        masterGain.gain.value = 1.65;
+        masterGain.connect(audioContext.destination);
       }
-    }
-
-    async function loadPlayableSample(noteNumber) {
-      const playable = sampleCache.get(`play:${noteNumber}`);
-      if (playable) return playable;
-
-      for (const sourceNote of nearestSampleNotes(noteNumber)) {
-        const buffer = await fetchSample(sourceNote);
-        if (!buffer) continue;
-        const result = {
-          buffer,
-          playbackRate: Math.pow(2, (noteNumber - sourceNote) / 12)
-        };
-        sampleCache.set(`play:${noteNumber}`, result);
-        return result;
-      }
-
-      return null;
-    }
-
-    async function preloadSamples(noteNumbers) {
-      if (!audioContext) return;
-      await Promise.all([...new Set(noteNumbers)].map((noteNumber) => loadPlayableSample(noteNumber)));
+      audioFontPlayer.loader.decodeAfterLoading(audioContext, "_tone_0000_Aspirin_sf2_file");
     }
 
     function trigger(note) {
-      const sample = sampleCache.get(`play:${note.note}`);
-      if (!sample || !(sample.buffer instanceof AudioBuffer)) return;
-
-      const source = audioContext.createBufferSource();
-      const gain = audioContext.createGain();
-      const now = audioContext.currentTime;
-      source.buffer = sample.buffer;
-      source.playbackRate.value = sample.playbackRate;
-      gain.gain.setValueAtTime(Math.max(0.04, note.velocity / 220), now);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + Math.min(2.4, Math.max(0.16, note.end - note.start + 0.25)));
-      source.connect(gain);
-      gain.connect(audioContext.destination);
-      source.start(now);
-      source.stop(now + Math.min(3, Math.max(0.2, note.end - note.start + 0.35)));
+      if (!audioContext || !masterGain || !pianoPreset) return;
+      const duration = Math.max(0.08, note.end - Math.max(note.start, currentTime));
+      const volume = Math.min(1.4, Math.max(0.18, note.velocity / 92));
+      audioFontPlayer.queueWaveTable(
+        audioContext,
+        masterGain,
+        pianoPreset,
+        0,
+        note.note,
+        duration,
+        volume
+      );
     }
 
     async function play() {
       if (!notes.length) return;
-      audioContext ||= new AudioContext();
+      prepareAudio();
       await audioContext.resume();
       const label = meta.textContent;
-      meta.textContent = `${label} · loading piano samples`;
-      await preloadSamples(notes.map((note) => note.note));
-      meta.textContent = label;
+      if (!pianoPreset) meta.textContent = `${label} · piano preset failed to load`;
       playing = true;
       startTime = performance.now() / 1000 - currentTime;
       triggered = new Set();
