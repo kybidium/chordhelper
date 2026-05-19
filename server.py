@@ -388,6 +388,7 @@ PLAYER_PAGE = """<!doctype html>
     let audioContext = null;
     let triggered = new Set();
     const sampleCache = new Map();
+    const sampleMisses = new Set();
     const soundfontBase = "https://gleitz.github.io/midi-js-soundfonts/MusyngKite/acoustic_grand_piano-mp3";
 
     function resize() {
@@ -568,6 +569,14 @@ PLAYER_PAGE = """<!doctype html>
       return midiName(note).replace("#", "s");
     }
 
+    function nearestSampleNotes(noteNumber) {
+      const candidates = [noteNumber];
+      for (let distance = 1; distance <= 12; distance++) {
+        candidates.push(noteNumber - distance, noteNumber + distance);
+      }
+      return candidates.filter((note) => note >= 21 && note <= 108);
+    }
+
     function setNotes(nextNotes, name) {
       notes = nextNotes.sort((a, b) => a.start - b.start);
       if (!notes.length) throw new Error("No note events found in this MIDI.");
@@ -608,44 +617,65 @@ PLAYER_PAGE = """<!doctype html>
       await loadBuffer(buffer, name);
     }
 
-    async function loadSample(noteNumber) {
-      const cached = sampleCache.get(noteNumber);
+    async function fetchSample(sourceNote) {
+      const cached = sampleCache.get(sourceNote);
       if (cached) return cached;
+      if (sampleMisses.has(sourceNote)) return null;
       if (!audioContext) return null;
 
-      const promise = fetch(`${soundfontBase}/${soundfontName(noteNumber)}.mp3`)
+      const promise = fetch(`${soundfontBase}/${soundfontName(sourceNote)}.mp3`)
         .then((response) => {
           if (!response.ok) throw new Error("Sample unavailable.");
           return response.arrayBuffer();
         })
         .then((buffer) => audioContext.decodeAudioData(buffer))
         .then((buffer) => {
-          sampleCache.set(noteNumber, buffer);
+          sampleCache.set(sourceNote, buffer);
           return buffer;
         });
 
-      sampleCache.set(noteNumber, promise);
+      sampleCache.set(sourceNote, promise);
       try {
         return await promise;
       } catch {
-        sampleCache.delete(noteNumber);
+        sampleCache.delete(sourceNote);
+        sampleMisses.add(sourceNote);
         return null;
       }
     }
 
+    async function loadPlayableSample(noteNumber) {
+      const playable = sampleCache.get(`play:${noteNumber}`);
+      if (playable) return playable;
+
+      for (const sourceNote of nearestSampleNotes(noteNumber)) {
+        const buffer = await fetchSample(sourceNote);
+        if (!buffer) continue;
+        const result = {
+          buffer,
+          playbackRate: Math.pow(2, (noteNumber - sourceNote) / 12)
+        };
+        sampleCache.set(`play:${noteNumber}`, result);
+        return result;
+      }
+
+      return null;
+    }
+
     async function preloadSamples(noteNumbers) {
       if (!audioContext) return;
-      await Promise.all([...new Set(noteNumbers)].map((noteNumber) => loadSample(noteNumber)));
+      await Promise.all([...new Set(noteNumbers)].map((noteNumber) => loadPlayableSample(noteNumber)));
     }
 
     function trigger(note) {
-      const buffer = sampleCache.get(note.note);
-      if (!(buffer instanceof AudioBuffer)) return;
+      const sample = sampleCache.get(`play:${note.note}`);
+      if (!sample || !(sample.buffer instanceof AudioBuffer)) return;
 
       const source = audioContext.createBufferSource();
       const gain = audioContext.createGain();
       const now = audioContext.currentTime;
-      source.buffer = buffer;
+      source.buffer = sample.buffer;
+      source.playbackRate.value = sample.playbackRate;
       gain.gain.setValueAtTime(Math.max(0.04, note.velocity / 220), now);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + Math.min(2.4, Math.max(0.16, note.end - note.start + 0.25)));
       source.connect(gain);
